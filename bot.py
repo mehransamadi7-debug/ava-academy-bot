@@ -1,6 +1,13 @@
 import html
+import json
 import logging
 import os
+import random
+import re
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from telegram import (
     InlineKeyboardButton,
@@ -19,7 +26,6 @@ from telegram.ext import (
     filters,
 )
 
-# -------------------- لاگ و تنظیمات --------------------
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -33,6 +39,7 @@ LANGUAGES = {
     "it": "ایتالیایی 🇮🇹",
 }
 
+# آزمون کوتاه سنجش نوشتاری است؛ نتیجه برای مکالمه/شنیدار یا CEFR رسمی ادعا نمی‌شود.
 QUESTIONS = {
     "en": [
         {"q": "1. My name ___ Sara.", "options": ["am", "is", "are", "be"], "answer": 1},
@@ -45,6 +52,8 @@ QUESTIONS = {
         {"q": "8. By the time we arrived, the film ___.", "options": ["starts", "has started", "had started", "started"], "answer": 2},
         {"q": "9. If they had booked earlier, they ___ a better price.", "options": ["will get", "would get", "would have got", "got"], "answer": 2},
         {"q": "10. No sooner ___ the meeting begun than the lights went out.", "options": ["has", "had", "did", "was"], "answer": 1},
+        {"q": "11. Had I known about the traffic, I ___ earlier.", "options": ["would leave", "would have left", "left", "will leave"], "answer": 1},
+        {"q": "12. The report, ___ was published last week, has been widely criticized.", "options": ["who", "which", "where", "what"], "answer": 1},
     ],
     "de": [
         {"q": "1. Ich ___ Studentin.", "options": ["bin", "bist", "ist", "sind"], "answer": 0},
@@ -57,6 +66,8 @@ QUESTIONS = {
         {"q": "8. Nachdem er die E-Mail ___, rief er mich an.", "options": ["gelesen hatte", "hat gelesen", "liest", "gelesen hat"], "answer": 0},
         {"q": "9. Obwohl die Aufgabe schwierig ___, löste sie sie schnell.", "options": ["war", "ist", "wäre", "sei"], "answer": 0},
         {"q": "10. Hätte ich das früher gewusst, ___ ich dir Bescheid gesagt.", "options": ["hätte", "würde", "hatte", "werde"], "answer": 0},
+        {"q": "11. Wenn er pünktlich gekommen wäre, ___ wir den Zug erreicht.", "options": ["würden", "hätten", "hatten", "werden"], "answer": 1},
+        {"q": "12. Der Bericht muss bis Freitag ___.", "options": ["einreichen", "eingereicht werden", "eingereicht sein", "eingereicht"], "answer": 1},
     ],
     "fr": [
         {"q": "1. Je ___ Camille.", "options": ["m'appelle", "appelle", "me appelle", "s'appelle"], "answer": 0},
@@ -69,6 +80,8 @@ QUESTIONS = {
         {"q": "8. Quand elle est arrivée, ses amis ___ déjà partis.", "options": ["étaient", "ont été", "étaient été", "avaient"], "answer": 0},
         {"q": "9. Bien qu'il ___ beaucoup, il a échoué.", "options": ["ait étudié", "a étudié", "avait étudié", "étudie"], "answer": 0},
         {"q": "10. Non seulement elle a terminé le projet, ___ elle a aussi formé l'équipe.", "options": ["mais", "et", "que", "donc"], "answer": 0},
+        {"q": "11. Si j'avais su, je ne ___ pas venu.", "options": ["aurais", "serais", "serai", "étais"], "answer": 1},
+        {"q": "12. Le rapport doit être ___ avant vendredi.", "options": ["remettre", "remis", "remettait", "rendre"], "answer": 1},
     ],
     "it": [
         {"q": "1. Mi ___ Luca.", "options": ["chiamo", "chiama", "chiamano", "chiamate"], "answer": 0},
@@ -78,324 +91,876 @@ QUESTIONS = {
         {"q": "5. Studio italiano ___ sei mesi.", "options": ["da", "per", "dal", "fa"], "answer": 0},
         {"q": "6. Se avessi una settimana libera, ___ in Sicilia.", "options": ["andrei", "andrò", "andavo", "vado"], "answer": 0},
         {"q": "7. Credo che loro ___ già partiti.", "options": ["siano", "sono", "erano", "essere"], "answer": 0},
-        {"q": "8. Когда siamo arrivati, loro ___ già il negozio.", "options": ["avevano chiuso", "hanno chiuso", "chiudevano", "chiusero"], "answer": 0},
+        {"q": "8. Quando siamo arrivati, loro ___ già il negozio.", "options": ["avevano chiuso", "hanno chiuso", "chiudevano", "chiusero"], "answer": 0},
         {"q": "9. Benché ___ molto stanco, ha continuato a lavorare.", "options": ["fosse", "era", "è", "sarà"], "answer": 0},
-        {"q": "10. Se me l'___ detto قبل prima, avrei potuto aiutarti.", "options": ["avessi", "avrei", "hai", "avevi"], "answer": 0},
+        {"q": "10. Se me l'___ detto prima, avrei potuto aiutarti.", "options": ["avessi", "avrei", "hai", "avevi"], "answer": 0},
+        {"q": "11. Se avessi saputo la verità, non ___ venuto.", "options": ["avrei", "ero", "sarei", "sarò"], "answer": 2},
+        {"q": "12. Il rapporto deve essere ___.", "options": ["consegnare", "consegnato", "consegnava", "consegna"], "answer": 1},
     ],
 }
 
+# جلوگیری از الگوی قابل‌حدسِ محل گزینهٔ درست؛ پاسخ و گزینه‌ها با هم جابه‌جا می‌شوند.
+_secure_random = random.SystemRandom()
+for _language_questions in QUESTIONS.values():
+    for _question in _language_questions:
+        _correct_option = _question["options"][_question["answer"]]
+        _secure_random.shuffle(_question["options"])
+        _question["answer"] = _question["options"].index(_correct_option)
+
 GOALS = {
-    "goal_migration": "مهاجرت و اقامت 🌍",
-    "goal_travel": "مکالمه روان و سفر ✈️",
-    "goal_exam": "آزمون‌های بین‌المللی (IELTS / TestDaF / DELF / CILS) 📜",
-    "goal_career": "پیشرفت شغلی، مصاحبه و بیزینس 💼",
+    "study": "تحصیل یا مهاجرت",
+    "exam": "آمادگی آزمون بین‌المللی",
+    "work": "کار و مکالمهٔ حرفه‌ای",
+    "general": "مکالمهٔ روزمره و سفر",
+    "child": "یادگیری برای کودک یا نوجوان",
+    "unsure": "هنوز مطمئن نیستم؛ راهنمایی می‌خواهم",
 }
+EXAMS = {
+    "en": {"ielts": "IELTS", "toefl": "TOEFL", "other": "سایر / هنوز انتخاب نکرده‌ام"},
+    "de": {"goethe": "Goethe", "telc": "telc", "testdaf": "TestDaF", "osd": "ÖSD", "other": "سایر / هنوز انتخاب نکرده‌ام"},
+    "fr": {"delf": "DELF", "tef": "TEF", "other": "سایر / هنوز انتخاب نکرده‌ام"},
+    "it": {"cils": "CILS", "celi": "CELI", "other": "سایر / هنوز انتخاب نکرده‌ام"},
+}
+LEARNERS = {
+    "self_adult": "برای خودم — بزرگسال",
+    "self_student": "برای خودم — دانش‌آموز/دانشجو",
+    "child": "برای فرزندم",
+    "unsure": "هنوز مشخص نیست",
+}
+AGE_GROUPS = {
+    "age_6_9": "۶ تا ۹ سال",
+    "age_10_13": "۱۰ تا ۱۳ سال",
+    "age_14_17": "۱۴ تا ۱۷ سال",
+    "age_adult": "۱۸ سال به بالا",
+}
+FORMATS = {
+    "online_private": "آنلاین خصوصی",
+    "online_group": "آنلاین گروهی",
+    "onsite_private": "حضوری خصوصی",
+    "onsite_group": "حضوری گروهی",
+    "flexible": "فرقی ندارد / راهنمایی می‌خواهم",
+}
+START_TIMES = {
+    "now": "همین ماه",
+    "soon": "۱ تا ۳ ماه آینده",
+    "later": "۳ تا ۶ ماه آینده",
+    "exploring": "فعلاً فقط در حال بررسی هستم",
+}
+LANGUAGE_OPTIONS = [
+    [InlineKeyboardButton("🇬🇧 انگلیسی", callback_data="lang:en"),
+     InlineKeyboardButton("🇩🇪 آلمانی", callback_data="lang:de")],
+    [InlineKeyboardButton("🇫🇷 فرانسه", callback_data="lang:fr"),
+     InlineKeyboardButton("🇮🇹 ایتالیایی", callback_data="lang:it")],
+]
 
-user_sessions = {}
+user_sessions: dict[int, dict[str, Any]] = {}
 
-def generate_attractive_report(user_first_name: str, language_name: str, score: int, goal: str) -> str:
-    percentage = score * 10
-    
-    if score <= 2:
-        level_code = "A1"
-        level_title = "مبتدی (Starter / Breakthrough)"
-        bar = "🟩⬜⬜⬜⬜"
-        analysis = (
-            "▫️ <b>وضعیت تسلط:</b> شما مفاهیم پایه‌ای و برخی واژگان اولیه را می‌شناسید، اما برای ساخت جملات پیوسته و مکالمه مستقل به آموزش ساختارمند نیاز دارید.\n"
-            "▫️ <b>نقاط قوت:</b> علاقه و آمادگی کامل ذهن برای ساخت فونداسیون اصولی زبان.\n"
-            "▫️ <b>مسیر پیشنهادی آوا:</b> ورود به دوره مکالمه مقدماتی فشرده با تمرکز بر شکستن سد مکالمه و تقویت تلفظ."
-        )
-    elif score <= 4:
-        level_code = "A2"
-        level_title = "پایه (Elementary / Waystage)"
-        bar = "🟩🟩⬜⬜⬜"
-        analysis = (
-            "▫️ <b>وضعیت تسلط:</b> توانایی درک و ساخت جملات برای امور روزمره، خرید و معرفی. برای مکالمه بدون مکث و درک ساختارهای گذشته و آینده نیازمند تمرین بیشتر هستید.\n"
-            "▫️ <b>نقاط قوت:</b> درک کلی ساختار زبان و توانایی رفع نیازهای اصلی روزمره.\n"
-            "▫️ <b>مسیر پیشنهادی آوا:</b> دوره تقویت دایره لغات فعال و کارگاه‌های مکالمه موضوعی برای انتقال سریع به سطح متوسط."
-        )
-    elif score <= 6:
-        level_code = "B1"
-        level_title = "متوسط (Intermediate / Threshold)"
-        bar = "🟩🟩🟩⬜⬜"
-        analysis = (
-            "▫️ <b>وضعیت تسلط:</b> شما از نقطه عطف یادگیری عبور کرده‌اید! توانایی توضیح تجربیات شخصی، اهداف و برنامه‌ها را دارید. چالش اصلی شما تسلط بر گرامرهای ترکیبی و گسترش اصطلاحات روزمره است.\n"
-            "▫️ <b>نقاط قوت:</b> استقلال نسبی زبانی و اعتمادبه‌نفس در گفتگو.\n"
-            "▫️ <b>مسیر پیشنهادی آوا:</b> شرکت در دوره‌های آمادگی آزمون یا کلاس‌های بحث آزاد (Free Discussion) آکادمی جهت رسیدن به تسلط کامل."
-        )
-    elif score <= 8:
-        level_code = "B2"
-        level_title = "متوسط رو به بالا (Vantage / Upper-Intermediate)"
-        bar = "🟩🟩🟩🟩⬜"
-        analysis = (
-            "▫️ <b>وضعیت تسلط:</b> تسلط تحسین‌برانگیز! شما قادر به تحلیل موضوعات پیچیده، درک اخبار و مکالمه طبیعی با گویشوران بومی هستید. تنها جزئیات ساختاری و اصطلاحات پیشرفته نیازمند صیقل‌کاری هستند.\n"
-            "▫️ <b>نقاط قوت:</b> تسلط بالا بر ساختارهای گرامری و سرعت پردازش ذهنی زبان.\n"
-            "▫️ <b>مسیر پیشنهادی آوا:</b> دوره‌های تخصصی آمادگی آزمون برای نمرات تاپ یا دوره‌های Business Language برای کار و مهاجرت تخصصی."
-        )
-    else:
-        level_code = "C1"
-        level_title = "پیشرفته (Effective Operational Proficiency)"
-        bar = "🟩🟩🟩🟩🟩"
-        analysis = (
-            "▫️ <b>وضعیت تسلط:</b> تبریک! شما به سطحی از تسلط رسیده‌اید که زبان را کاملاً منعطف، دقیق و بدون احساس خستگی در محیط‌های تحصیلی و کاری سطح اول بین‌المللی به کار می‌برید.\n"
-            "▫️ <b>نقاط قوت:</b> دقت ساختاری فوق‌العاده و درک عمیق مفاهیم ضمنی و اصطلاحات زبان.\n"
-            "▫️ <b>مسیر پیشنهادی آوا:</b> کارگاه‌های پیشرفته نگارش آکادمیک و تکنیک‌های نمره ۸ به بالای آیلتس/سطوح معادل."
-        )
 
-    report = (
-        f"📋 <b>کارنامه جامع تعیین سطح هوشمند آکادمی آوا</b>\n"
-        f"═══════════════════\n"
-        f"👤 <b>زبان‌آموز:</b> {html.escape(user_first_name)}\n"
-        f"🌐 <b>زبان سنجش‌شده:</b> {language_name}\n"
-        f"🎯 <b>هدف اعلام‌شده:</b> {html.escape(goal)}\n\n"
-        f"📊 <b>نتیجه ارزیابی:</b>\n"
-        f"▫️ نمره آزمون: <b>{score} از ۱۰</b> (میزان تسلط: <b>{percentage}%</b>)\n"
-        f"▫️ شاخص پیشرفت: {bar}\n"
-        f"▫️ سطح طبق استاندارد CEFR اروپا: <b>{level_code} — {level_title}</b>\n\n"
-        f"🔍 <b>تحلیل اختصاصی کارشناسان آموزشی:</b>\n"
-        f"{analysis}\n\n"
-        f"═══════════════════\n"
-        f"🎁 <b>هدیه ویژه شما از طرف آکادمی آوا:</b>\n"
-        f"یک جلسه مشاوره تخصصی آموزشی و تنظیم نقشه راه یادگیری با کارشناسان ارشد آوا برای شما رزرو شد. مشاوران ما به زودی با شما تماس خواهند گرفت. 📞✨"
+def db_path() -> str:
+    return os.getenv("LEADS_DB_PATH", "leads.db").strip() or "leads.db"
+
+
+def connect_db() -> sqlite3.Connection:
+    path = db_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 20000")
+    return conn
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def init_database() -> None:
+    with connect_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS funnel_sessions (
+                user_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS funnel_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                event TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}'
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lead_code TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                telegram_user_id INTEGER NOT NULL,
+                username TEXT,
+                first_name TEXT,
+                last_name TEXT,
+                phone TEXT NOT NULL,
+                contact_verified INTEGER NOT NULL,
+                language_key TEXT NOT NULL,
+                language_name TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                total_questions INTEGER NOT NULL,
+                estimated_level TEXT NOT NULL,
+                goal_key TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                exam TEXT,
+                learner TEXT NOT NULL,
+                age_group TEXT,
+                study_format TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                city TEXT,
+                source TEXT NOT NULL,
+                quality_score INTEGER NOT NULL,
+                quality_label TEXT NOT NULL,
+                notified_at TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_created ON funnel_events(created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source ON funnel_events(source)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_source ON leads(source)")
+
+
+def load_session(user_id: int) -> dict[str, Any] | None:
+    if user_id in user_sessions:
+        return user_sessions[user_id]
+    try:
+        with connect_db() as conn:
+            row = conn.execute(
+                "SELECT data_json FROM funnel_sessions WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        if row:
+            session = json.loads(row["data_json"])
+            user_sessions[user_id] = session
+            return session
+    except Exception:
+        logger.exception("Could not load funnel session")
+    return None
+
+
+def persist_session(user_id: int, chat_id: int, session: dict[str, Any]) -> None:
+    user_sessions[user_id] = session
+    now = utc_now()
+    try:
+        with connect_db() as conn:
+            conn.execute("""
+                INSERT INTO funnel_sessions(user_id, chat_id, state, source, created_at, updated_at, data_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    chat_id=excluded.chat_id,
+                    state=excluded.state,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at,
+                    data_json=excluded.data_json
+            """, (
+                user_id, chat_id, session.get("state", ""),
+                session.get("source", "organic"), session.get("started_at", now),
+                now, json.dumps(session, ensure_ascii=False),
+            ))
+    except Exception:
+        logger.exception("Could not persist funnel session")
+
+
+def track(user_id: int, event: str, session: dict[str, Any], details: dict[str, Any] | None = None) -> None:
+    try:
+        with connect_db() as conn:
+            conn.execute(
+                "INSERT INTO funnel_events(user_id, event, source, created_at, details_json) VALUES (?, ?, ?, ?, ?)",
+                (user_id, event, session.get("source", "organic"), utc_now(),
+                 json.dumps(details or {}, ensure_ascii=False)),
+            )
+    except Exception:
+        logger.exception("Could not persist funnel event %s", event)
+
+
+def level_info(score: int, total: int) -> tuple[str, str]:
+    ratio = score / max(total, 1)
+    if ratio <= 0.25:
+        return "مقدماتی", "برای شروع، تمرکز روی واژگان پایه و جمله‌سازی روزمره پیشنهاد می‌شود."
+    if ratio <= 0.50:
+        return "پایه", "ساختارهای روزمره را تا حدی می‌شناسید؛ تمرین پیوسته و مکالمهٔ هدایت‌شده کمک می‌کند."
+    if ratio <= 0.75:
+        return "متوسط", "پایهٔ خوبی دارید؛ روانی مکالمه و دقت در ساختارهای پیچیده‌تر را تقویت کنید."
+    return "متوسط رو به پیشرفته", "عملکرد نوشتاری خوبی نشان دادید؛ ارزیابی گفتاری و شنیداری برای انتخاب کلاس مناسب لازم است."
+
+
+def lead_quality(session: dict[str, Any], contact_verified: bool = True) -> tuple[int, str]:
+    # امتیاز، اولویت تماس است و تخمین احتمال خرید نیست؛ بعداً با دادهٔ واقعی فروش تنظیم شود.
+    goal_points = {"study": 25, "exam": 25, "work": 18, "child": 22, "general": 10, "unsure": 3}
+    time_points = {"now": 30, "soon": 24, "later": 12, "exploring": 0}
+    format_points = 10 if session.get("format_key") != "flexible" else 3
+    learner_points = 10 if session.get("learner_key") != "unsure" else 2
+    exam_points = 5 if session.get("goal_key") == "exam" and session.get("exam_key") not in (None, "other") else 0
+    contact_points = 20 if contact_verified else 12
+    score = min(100, goal_points.get(session.get("goal_key"), 0)
+                + time_points.get(session.get("start_time_key"), 0)
+                + format_points + learner_points + exam_points + contact_points)
+    if score >= 75 and contact_verified:
+        return score, "اولویت بالا 🔥"
+    if score >= 55:
+        return score, "اولویت متوسط 🟠"
+    return score, "پیگیری پرورشی 🟡"
+
+
+def report_text(first_name: str, language: str, score: int, total: int, goal: str) -> str:
+    level, recommendation = level_info(score, total)
+    percentage = round(100 * score / max(total, 1))
+    return (
+        "📋 <b>نتیجهٔ ارزیابی اولیهٔ آکادمی زبان آوا</b>\n"
+        "═══════════════════\n"
+        f"👤 زبان‌آموز: {html.escape(first_name)}\n"
+        f"🌐 زبان: {html.escape(language)}\n"
+        f"🎯 هدف: {html.escape(goal)}\n\n"
+        f"📊 نمرهٔ آزمون: <b>{score} از {total}</b> ({percentage}٪ پاسخ درست)\n"
+        f"🧭 برداشت اولیه: <b>{level}</b>\n"
+        f"💡 {recommendation}\n\n"
+        "این آزمون کوتاه، واژگان و ساختارهای نوشتاری را می‌سنجد و تعیین سطح رسمی CEFR یا سنجش کامل مکالمه و شنیدار نیست. "
+        "مشاور آوا می‌تواند برای انتخاب کلاس مناسب، ارزیابی کامل‌تری هماهنگ کند."
     )
-    return report
+
+
+def keyboard(items: dict[str, str], prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"{prefix}{key}")]
+        for key, label in items.items()
+    ])
+
+
+async def send_next_step(chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = load_session(user_id)
+    if not session:
+        return
+    state = session.get("state")
+    if state == "choosing_language":
+        await context.bot.send_message(
+            chat_id, "برای کدام زبان دنبال کلاس یا پیشرفت هستید؟",
+            reply_markup=InlineKeyboardMarkup(LANGUAGE_OPTIONS),
+        )
+    elif state == "quiz":
+        await send_question(chat_id, user_id, context)
+    elif state == "awaiting_goal":
+        await context.bot.send_message(chat_id, "🎯 <b>هدف اصلی‌تان چیست؟</b>",
+                                       reply_markup=keyboard(GOALS, "goal:"), parse_mode="HTML")
+    elif state == "awaiting_exam":
+        await context.bot.send_message(chat_id, "کدام آزمون مدنظرتان است؟",
+                                       reply_markup=keyboard(EXAMS[session["language"]], "exam:"))
+    elif state == "awaiting_learner":
+        await context.bot.send_message(chat_id, "این مسیر برای چه کسی است؟",
+                                       reply_markup=keyboard(LEARNERS, "learner:"))
+    elif state == "awaiting_age":
+        await context.bot.send_message(chat_id, "سن زبان‌آموز در کدام بازه است؟",
+                                       reply_markup=keyboard(AGE_GROUPS, "age:"))
+    elif state == "awaiting_format":
+        await context.bot.send_message(chat_id, "کدام شیوهٔ کلاس برایتان مناسب‌تر است؟",
+                                       reply_markup=keyboard(FORMATS, "format:"))
+    elif state == "awaiting_start_time":
+        await context.bot.send_message(chat_id, "احتمالاً چه زمانی می‌خواهید شروع کنید؟",
+                                       reply_markup=keyboard(START_TIMES, "time:"))
+    elif state == "awaiting_city":
+        await context.bot.send_message(chat_id, "برای کلاس حضوری، شهر محل برگزاری را بنویسید. (اگر مایل نیستید «رد کردن» را بفرستید.)")
+    elif state == "awaiting_contact":
+        await show_result_and_contact(chat_id, user_id, context)
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user or not update.message:
+    user, message = update.effective_user, update.message
+    if not user or not message:
+        return
+    raw_source = context.args[0] if context.args else "organic"
+    source = re.sub(r"[^A-Za-z0-9_-]", "", raw_source)[:64] or "organic"
+    existing = load_session(user.id)
+    if existing and existing.get("state") not in ("completed", "declined", "abandoned") and not context.args:
+        await message.reply_text(
+            "یک مسیر نیمه‌کاره پیدا کردم. از همان‌جا ادامه می‌دهید یا از نو شروع می‌کنید؟",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("ادامه", callback_data="flow:resume"),
+                InlineKeyboardButton("شروع از اول", callback_data="flow:restart"),
+            ]]),
+        )
         return
 
-    user_sessions[user.id] = {
+    session = {
         "state": "choosing_language",
         "score": 0,
         "question_index": 0,
+        "answers": [],
+        "source": source,
+        "started_at": utc_now(),
+        "first_name": user.first_name,
     }
-
-    keyboard = [
-        [InlineKeyboardButton("🇬🇧 انگلیسی", callback_data="lang:en"), InlineKeyboardButton("🇩🇪 آلمانی", callback_data="lang:de")],
-        [InlineKeyboardButton("🇫🇷 فرانسه", callback_data="lang:fr"), InlineKeyboardButton("🇮🇹 ایتالیایی", callback_data="lang:it")],
-    ]
-
-    welcome_text = (
-        f"سلام {html.escape(user.first_name)} عزیز! به <b>آکادمی زبان‌های خارجی آوا</b> خوش آمدید 🎓✨\n\n"
-        "این ربات با آزمون استاندارد ۱۰ سؤالی، سطح زبانی شما را طبق چارچوب مرجع اروپایی (CEFR) تحلیل کرده و کارنامه اختصاصی صادر می‌کند.\n\n"
-        "📌 <i>لطفاً زبانی که مایل به ارزیابی آن هستید را انتخاب کنید:</i>"
+    persist_session(user.id, message.chat_id, session)
+    track(user.id, "start", session, {"start_parameter": source})
+    await message.reply_text(
+        f"سلام {html.escape(user.first_name)} عزیز 👋 به آکادمی زبان آوا خوش آمدی.\n\n"
+        "با یک آزمون کوتاه، مسیر مناسب یادگیری زبانت را پیدا می‌کنیم. بعد از آزمون چند سؤال دربارهٔ هدف و زمان شروع می‌پرسیم تا اگر خواستی، مشاور پیشنهاد دقیق‌تری بدهد.\n\n"
+        "نتیجهٔ آزمون را بدون شماره هم می‌بینی. برای ادامهٔ مسیر و آمار کمپین، وضعیت آزمون و انتخاب‌ها ذخیره می‌شود؛ شماره فقط وقتی ذخیره و برای آوا ارسال می‌شود که خودت درخواست تماس بدهی. با /forget می‌توانی داده‌هایت را پاک کنی.\n\n"
+        "⏱ حدود ۳ دقیقه",
+        reply_markup=InlineKeyboardMarkup(LANGUAGE_OPTIONS),
+        parse_mode="HTML",
     )
-    await update.message.reply_text(welcome_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+
+
+async def resume_or_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if query.data == "flow:restart":
+        previous = load_session(user_id) or {}
+        user_sessions.pop(user_id, None)
+        session = {
+            "state": "choosing_language", "score": 0, "question_index": 0,
+            "answers": [], "source": previous.get("source", "organic"), "started_at": utc_now(),
+            "first_name": query.from_user.first_name,
+        }
+        persist_session(user_id, query.message.chat_id, session)
+        track(user_id, "restart", session)
+        await query.answer()
+        await query.edit_message_text("از نو شروع شد. زبانی را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(LANGUAGE_OPTIONS))
+        return
+    await query.answer()
+    session = load_session(user_id)
+    if not session:
+        await query.edit_message_text("نشست پیدا نشد؛ لطفاً /start را بزنید.")
+        return
+    await query.edit_message_text("ادامه می‌دهیم 👇")
+    await send_next_step(query.message.chat_id, user_id, context)
+
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-
     user_id = query.from_user.id
-    language = query.data.split(":", 1)[1]
-
-    if language not in QUESTIONS:
-        await query.edit_message_text("این زبان یافت نشد. لطفاً /start را بزنید.")
+    session = load_session(user_id)
+    lang = query.data.split(":", 1)[1]
+    if not session or lang not in QUESTIONS or session.get("state") != "choosing_language":
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
         return
-
-    user_sessions[user_id] = {
-        "state": "quiz",
-        "language": language,
-        "score": 0,
-        "question_index": 0,
-    }
-
+    session.update(language=lang, total_questions=len(QUESTIONS[lang]), state="quiz",
+                   question_index=0, score=0, answers=[])
+    persist_session(user_id, query.message.chat_id, session)
+    track(user_id, "language_selected", session, {"language": lang})
+    await query.answer()
     await query.edit_message_text(
-        f"✅ زبان انتخابی شما: <b>{LANGUAGES[language]}</b>\n\n"
-        "آزمون ۱۰ سؤالی آغاز شد. برای هر سؤال تنها یک گزینه را انتخاب نمایید. موفق باشید! 🎯",
+        f"زبان انتخابی: <b>{LANGUAGES[lang]}</b>\nآزمون {len(QUESTIONS[lang])} سؤالی شروع شد. گزینهٔ درست را انتخاب کن.",
         parse_mode="HTML",
     )
     await send_question(query.message.chat_id, user_id, context)
 
+
 async def send_question(chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE):
-    session = user_sessions.get(user_id)
-    if not session:
+    session = load_session(user_id)
+    if not session or session.get("state") != "quiz":
         return
-
-    language = session["language"]
-    q_idx = session["question_index"]
-    question = QUESTIONS[language][q_idx]
-
-    keyboard = [
-        [InlineKeyboardButton(opt, callback_data=f"ans:{q_idx}:{opt_idx}")]
-        for opt_idx, opt in enumerate(question["options"])
-    ]
-
-    msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text=f"❓ <b>سؤال {q_idx + 1} از ۱۰</b>\n\n{html.escape(question['q'])}",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML",
+    questions = QUESTIONS[session["language"]]
+    index = session["question_index"]
+    if index >= len(questions):
+        return
+    question = questions[index]
+    buttons = [[InlineKeyboardButton(option, callback_data=f"ans:{index}:{option_index}")]
+               for option_index, option in enumerate(question["options"])]
+    sent = await context.bot.send_message(
+        chat_id, f"❓ <b>{index + 1}/{len(questions)}</b>\n\n{html.escape(question['q'])}",
+        reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML",
     )
-    session["current_msg_id"] = msg.message_id
+    session["current_msg_id"] = sent.message_id
+    persist_session(user_id, chat_id, session)
+
 
 async def answer_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
-    session = user_sessions.get(user_id)
-
+    session = load_session(user_id)
     if not session or session.get("state") != "quiz":
-        await query.answer("آزمون فعال نیست. لطفاً /start را بزنید.", show_alert=True)
+        await query.answer("آزمون فعالی پیدا نشد. /start را بزنید.", show_alert=True)
         return
-
     try:
-        _, q_idx_str, opt_idx_str = query.data.split(":")
-        q_idx = int(q_idx_str)
-        opt_idx = int(opt_idx_str)
-    except Exception:
-        await query.answer("پاسخ نامعتبر.", show_alert=True)
+        _, raw_question, raw_option = query.data.split(":")
+        index, option_index = int(raw_question), int(raw_option)
+    except (ValueError, AttributeError):
+        await query.answer("پاسخ نامعتبر است.", show_alert=True)
         return
-
-    if q_idx != session["question_index"] or query.message.message_id != session.get("current_msg_id"):
-        await query.answer("این سؤال قبلاً پاسخ داده شده است.", show_alert=True)
+    questions = QUESTIONS.get(session.get("language"), [])
+    if (not query.message or index != session.get("question_index")
+            or query.message.message_id != session.get("current_msg_id")
+            or index >= len(questions) or option_index not in range(len(questions[index]["options"]))):
+        await query.answer("این سؤال قبلاً پاسخ داده شده یا منقضی شده است.", show_alert=True)
         return
-
-    language = session["language"]
-    if opt_idx == QUESTIONS[language][q_idx]["answer"]:
-        session["score"] += 1
-
-    session["question_index"] += 1
+    correct = option_index == questions[index]["answer"]
+    session["score"] += int(correct)
+    session.setdefault("answers", []).append({"question": index, "correct": correct})
+    track(user_id, "question_answered", session, {"question": index + 1, "correct": correct})
+    session["question_index"] = index + 1
+    persist_session(user_id, query.message.chat_id, session)
     await query.answer()
     await query.edit_message_reply_markup(reply_markup=None)
-
-    if session["question_index"] < len(QUESTIONS[language]):
+    if session["question_index"] < len(questions):
         await send_question(query.message.chat_id, user_id, context)
-    else:
-        session["state"] = "awaiting_goal"
-        keyboard = [
-            [InlineKeyboardButton("مهاجرت و اقامت 🌍", callback_data="goal_migration")],
-            [InlineKeyboardButton("مکالمه روان و سفر ✈️", callback_data="goal_travel")],
-            [InlineKeyboardButton("آزمون‌های بین‌المللی (IELTS/...) 📜", callback_data="goal_exam")],
-            [InlineKeyboardButton("پیشرفت شغلی، کاری و تحصیلی 💼", callback_data="goal_career")],
-        ]
-        finish_text = (
-            "🎉 <b>پاسخ‌های شما با موفقیت ثبت شد!</b>\n\n"
-            "🧠 سیستم هوشمند آوا در حال تحلیل پاسخ‌ها، درصد تسلط و سطح دقیق CEFR شماست.\n\n"
-            "🎯 <i>برای اینکه نقشه راه و تحلیل دقیق متناسب با نیاز شما صادر شود، لطفاً <b>هدف اصلی</b> خود را انتخاب کنید:</i>"
-        )
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=finish_text,
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="HTML",
-        )
+        return
+    session["state"] = "awaiting_goal"
+    persist_session(user_id, query.message.chat_id, session)
+    track(user_id, "quiz_completed", session, {"score": session["score"], "total": len(questions)})
+    await context.bot.send_message(
+        query.message.chat_id,
+        "✅ آزمون تمام شد. حالا با چند انتخاب کوتاه پیشنهاد را به هدفت نزدیک می‌کنیم.\n\n🎯 <b>هدف اصلی‌ات چیست؟</b>",
+        reply_markup=keyboard(GOALS, "goal:"), parse_mode="HTML",
+    )
+
 
 async def goal_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
-    session = user_sessions.get(user_id)
-
-    if not session or session.get("state") != "awaiting_goal":
-        await query.answer("لطفاً با /start از ابتدا شروع کنید.", show_alert=True)
+    session = load_session(user_id)
+    goal_key = query.data.split(":", 1)[1]
+    if not session or session.get("state") != "awaiting_goal" or goal_key not in GOALS:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
         return
-
-    goal_key = query.data
-    goal_text = GOALS.get(goal_key, "نامشخص")
-    session["goal"] = goal_text
-    session["state"] = "awaiting_contact"
-
+    session.update(goal_key=goal_key, goal=GOALS[goal_key])
+    if goal_key == "exam":
+        session["state"] = "awaiting_exam"
+        next_items = EXAMS[session.get("language", "en")]
+        question_text, prefix, items = "کدام آزمون مدنظرتان است؟", "exam:", next_items
+    else:
+        session["exam"] = ""
+        session["state"] = "awaiting_learner"
+        question_text, prefix, items = "این مسیر برای چه کسی است؟", "learner:", LEARNERS
+    persist_session(user_id, query.message.chat_id, session)
+    track(user_id, "goal_selected", session, {"goal": goal_key})
     await query.answer()
     await query.edit_message_reply_markup(reply_markup=None)
+    await context.bot.send_message(query.message.chat_id, question_text, reply_markup=keyboard(items, prefix))
 
-    contact_btn = ReplyKeyboardMarkup(
-        [[KeyboardButton("📊 مشاهده کارنامه و دریافت مشاوره تخصصی 📱", request_contact=True)]],
+
+async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    session = load_session(user_id)
+    exam_key = query.data.split(":", 1)[1]
+    exams = EXAMS.get(session.get("language", "") if session else "", {})
+    if not session or session.get("state") != "awaiting_exam" or exam_key not in exams:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
+        return
+    session.update(exam_key=exam_key, exam=exams[exam_key], state="awaiting_learner")
+    persist_session(user_id, query.message.chat_id, session)
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    await context.bot.send_message(query.message.chat_id, "این مسیر برای چه کسی است؟", reply_markup=keyboard(LEARNERS, "learner:"))
+
+
+async def learner_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    session = load_session(user_id)
+    key = query.data.split(":", 1)[1]
+    if not session or session.get("state") != "awaiting_learner" or key not in LEARNERS:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
+        return
+    session.update(learner_key=key, learner=LEARNERS[key])
+    if key == "child":
+        session["state"] = "awaiting_age"
+    else:
+        session["age_group"] = ""
+        session["state"] = "awaiting_format"
+    persist_session(user_id, query.message.chat_id, session)
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    if session["state"] == "awaiting_age":
+        await context.bot.send_message(query.message.chat_id, "سن زبان‌آموز در کدام بازه است؟", reply_markup=keyboard(AGE_GROUPS, "age:"))
+    else:
+        await context.bot.send_message(query.message.chat_id, "کدام شیوهٔ کلاس برایتان مناسب‌تر است؟", reply_markup=keyboard(FORMATS, "format:"))
+
+
+async def age_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    session = load_session(user_id)
+    key = query.data.split(":", 1)[1]
+    if not session or session.get("state") != "awaiting_age" or key not in AGE_GROUPS:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
+        return
+    session.update(age_group=AGE_GROUPS[key], state="awaiting_format")
+    persist_session(user_id, query.message.chat_id, session)
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    await context.bot.send_message(query.message.chat_id, "کدام شیوهٔ کلاس برایتان مناسب‌تر است؟", reply_markup=keyboard(FORMATS, "format:"))
+
+
+async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    session = load_session(user_id)
+    key = query.data.split(":", 1)[1]
+    if not session or session.get("state") != "awaiting_format" or key not in FORMATS:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
+        return
+    session.update(format_key=key, study_format=FORMATS[key], state="awaiting_start_time")
+    persist_session(user_id, query.message.chat_id, session)
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    await context.bot.send_message(query.message.chat_id, "احتمالاً چه زمانی می‌خواهید شروع کنید؟", reply_markup=keyboard(START_TIMES, "time:"))
+
+
+async def time_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    session = load_session(user_id)
+    key = query.data.split(":", 1)[1]
+    if not session or session.get("state") != "awaiting_start_time" or key not in START_TIMES:
+        await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
+        return
+    session.update(start_time_key=key, start_time=START_TIMES[key])
+    if session.get("format_key", "").startswith("onsite"):
+        session["state"] = "awaiting_city"
+    else:
+        session["city"] = ""
+        session["state"] = "awaiting_contact"
+    persist_session(user_id, query.message.chat_id, session)
+    track(user_id, "intent_completed", session, {"goal": session.get("goal_key"), "time": key})
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    if session["state"] == "awaiting_city":
+        await context.bot.send_message(query.message.chat_id, "برای کلاس حضوری، شهر محل برگزاری را بنویسید. (برای رد کردن، «رد کردن» را بفرستید.)")
+    else:
+        await show_result_and_contact(query.message.chat_id, user_id, context)
+
+
+async def show_result_and_contact(chat_id: int, user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    session = load_session(user_id)
+    if not session:
+        return
+    language_key = session.get("language", "en")
+    total = session.get("total_questions", len(QUESTIONS.get(language_key, [])))
+    level, _ = level_info(session.get("score", 0), total)
+    await context.bot.send_message(
+        chat_id,
+        report_text(session.get("first_name", "دوست آوا"), LANGUAGES.get(language_key, "نامشخص"), session.get("score", 0),
+                    total, session.get("goal", "نامشخص")),
+        parse_mode="HTML",
+    )
+    session["state"] = "awaiting_contact"
+    persist_session(user_id, chat_id, session)
+    track(user_id, "result_shown", session, {"level_estimate": level})
+    contact_keyboard = ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("📞 درخواست تماس مشاور آوا", request_contact=True)],
+            [KeyboardButton("فعلاً تماس نمی‌خواهم")],
+        ],
         resize_keyboard=True,
         one_time_keyboard=True,
     )
-
-    lead_gate_text = (
-        f"✨ هدف شما (<b>{goal_text}</b>) با موفقیت در پرونده ثبت شد!\n\n"
-        "📑 <b>کارنامه تحلیلی شما آماده نمایش است:</b>\n"
-        "▫️ سطح استاندارد بین‌المللی (CEFR)\n"
-        "▫️ نمودار و درصد تسلط زبانی\n"
-        "▫️ تحلیل نقاط قوت و ضعف\n"
-        "▫️ پیشنهاد نقشه راه اختصاصی آکادمی آوا\n\n"
-        "👇 <b>برای مشاهده فوری کارنامه کامل و رزرو مشاوره رایگان، لطفاً دکمه زیر را لمس نمایید:</b>"
-    )
     await context.bot.send_message(
-        chat_id=query.message.chat_id,
-        text=lead_gate_text,
-        reply_markup=contact_btn,
-        parse_mode="HTML",
+        chat_id,
+        "اگر دوست داری دربارهٔ کلاس مناسب، زمان‌بندی و هزینه‌ها با مشاور آوا صحبت کنی، شمارهٔ خودت را با دکمهٔ تماس بفرست. "
+        "ارسال شماره اختیاری است؛ با انتخاب «فعلاً تماس نمی‌خواهم» آزمون تمام می‌شود.",
+        reply_markup=contact_keyboard,
     )
+
+
+def insert_lead(user: Any, phone: str, session: dict[str, Any], contact_verified: bool) -> tuple[dict[str, Any] | None, bool]:
+    total = session.get("total_questions", 12)
+    estimate, _ = level_info(session.get("score", 0), total)
+    quality_score, quality_label = lead_quality(session, contact_verified)
+    lead_code = f"AVA-{datetime.now(timezone.utc).strftime('%y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    try:
+        with connect_db() as conn:
+            repeat = conn.execute(
+                "SELECT 1 FROM leads WHERE telegram_user_id = ? AND phone = ? LIMIT 1",
+                (user.id, phone),
+            ).fetchone() is not None
+            cur = conn.execute("""
+                INSERT INTO leads(
+                    lead_code, created_at, telegram_user_id, username, first_name, last_name,
+                    phone, contact_verified, language_key, language_name, score, total_questions,
+                    estimated_level, goal_key, goal, exam, learner, age_group, study_format, start_time, city,
+                    source, quality_score, quality_label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                lead_code, utc_now(), user.id, user.username, user.first_name, user.last_name,
+                phone, int(contact_verified), session.get("language", ""),
+                LANGUAGES.get(session.get("language", ""), "نامشخص"), session.get("score", 0),
+                total, estimate, session.get("goal_key", ""), session.get("goal", ""),
+                session.get("exam", ""), session.get("learner", ""), session.get("age_group", ""),
+                session.get("study_format", ""), session.get("start_time", ""),
+                session.get("city", ""), session.get("source", "organic"),
+                quality_score, quality_label,
+            ))
+            lead_id = cur.lastrowid
+        return {
+            "id": lead_id, "code": lead_code, "quality_score": quality_score,
+            "quality_label": quality_label, "repeat": repeat, "phone": phone,
+            "estimate": estimate, "total": total,
+        }, repeat
+    except Exception:
+        logger.exception("Could not save lead")
+        return None, False
+
+
+async def notify_admin(bot: Any, user: Any, session: dict[str, Any], lead: dict[str, Any] | None, contact_verified: bool) -> bool:
+    admin_chat_id = os.getenv("ADMIN_CHAT_ID", "").strip()
+    if not admin_chat_id or not lead:
+        logger.error("Lead is saved but admin notification cannot be sent; check ADMIN_CHAT_ID")
+        return False
+    try:
+        chat_id = int(admin_chat_id)
+        lead = dict(lead)
+        lead["username"] = f"@{user.username}" if user.username else "ندارد"
+        lead["name"] = f"{user.first_name} {user.last_name or ''}".strip()
+        lead["telegram_id"] = user.id
+        lead["phone_status"] = "تأییدشده با تلگرام" if contact_verified else "مالکیت شماره قابل تأیید نبود"
+        lead["language"] = LANGUAGES.get(session.get("language", ""), "نامشخص")
+        lead["score"] = session.get("score", 0)
+        lead["goal"] = session.get("goal", "")
+        lead["exam"] = session.get("exam", "")
+        lead["learner"] = session.get("learner", "")
+        lead["study_format"] = session.get("study_format", "")
+        lead["start_time"] = session.get("start_time", "")
+        lead["city"] = session.get("city", "")
+        lead["source"] = session.get("source", "organic")
+        duplicate = "⚠️ شمارهٔ تکراری در لیدهای قبلی" if lead["repeat"] else "لید جدید"
+        text = (
+            f"🔥 <b>{duplicate} — لید آوا</b>\n"
+            f"🧾 کد: <code>{html.escape(lead['code'])}</code>\n"
+            f"⭐ اولویت تماس: <b>{html.escape(lead['quality_label'])}</b> ({lead['quality_score']}/100)\n"
+            f"👤 {html.escape(lead['name'])} | @{html.escape(lead['username']) if lead['username'] != 'ندارد' else 'ندارد'}\n"
+            f"🆔 <code>{lead['telegram_id']}</code>\n"
+            f"📞 <code>{html.escape(lead['phone'])}</code> — {html.escape(lead['phone_status'])}\n"
+            f"🌐 {html.escape(lead['language'])} | آزمون: {lead['score']}/{lead['total']} | برآورد: {html.escape(lead['estimate'])}\n"
+            f"🎯 {html.escape(lead['goal'])}"
+            f"{' — ' + html.escape(lead['exam']) if lead['exam'] else ''}\n"
+            f"👥 {html.escape(lead['learner'])} | {html.escape(session.get('age_group', '—'))}\n"
+            f"🏫 {html.escape(lead['study_format'])} | ⏱ {html.escape(lead['start_time'])}\n"
+            f"📍 {html.escape(lead['city'] or '—')} | 📣 {html.escape(lead['source'])}\n"
+            "<i>امتیاز، راهنمای ترتیب پیگیری است و باید با نتیجهٔ تماس واقعی سنجیده شود.</i>"
+        )
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+        with connect_db() as conn:
+            conn.execute("UPDATE leads SET notified_at = ? WHERE id = ?", (utc_now(), lead["id"]))
+        return True
+    except Exception:
+        logger.exception("Lead notification failed; the saved lead remains in SQLite")
+        return False
+
 
 async def contact_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    message = update.message
-
+    user, message = update.effective_user, update.message
     if not user or not message or not message.contact:
         return
-
-    session = user_sessions.get(user.id)
+    session = load_session(user.id)
     if not session or session.get("state") != "awaiting_contact":
-        await message.reply_text("برای شروع مجدد، دستور /start را ارسال کنید.", reply_markup=ReplyKeyboardRemove())
+        await message.reply_text("برای شروع، /start را بزنید.", reply_markup=ReplyKeyboardRemove())
         return
-
-    phone = message.contact.phone_number
-    language_key = session.get("language", "en")
-    lang_name = LANGUAGES.get(language_key, "نامشخص")
-    score = session.get("score", 0)
-    goal = session.get("goal", "نامشخص")
-
-    # ۱. ارسال کارنامه به کاربر
-    report_text = generate_attractive_report(user.first_name, lang_name, score, goal)
-    await message.reply_text(report_text, reply_markup=ReplyKeyboardRemove(), parse_mode="HTML")
-
-    # ۲. ارسال گزارش به ادمین با قابلیت دیباگ کامل در لاگ
-    admin_id_env = os.getenv("ADMIN_CHAT_ID", "").strip()
-    logger.info(f"Trying to send lead for user {user.id} to ADMIN_CHAT_ID: '{admin_id_env}'")
-
-    if admin_id_env:
-        try:
-            admin_chat_id = int(admin_id_env)
-            lead_for_admin = (
-                "🔥 <b>لید جدید از آزمون تعیین سطح آوا!</b>\n"
-                "═══════════════════\n"
-                f"👤 <b>نام کاربر:</b> {html.escape(user.first_name)} {html.escape(user.last_name or '')}\n"
-                f"🔗 <b>یوزرنیم:</b> @{html.escape(user.username) if user.username else 'ندارد'}\n"
-                f"🆔 <b>آیدی تلگرام:</b> <code>{user.id}</code>\n"
-                f"📞 <b>شماره تماس:</b> <code>{html.escape(phone)}</code>\n"
-                f"🌐 <b>زبان آزمون:</b> {lang_name}\n"
-                f"📊 <b>نمره کسب‌شده:</b> {score} از ۱۰\n"
-                f"🎯 <b>هدف متقاضی:</b> {html.escape(goal)}\n"
-                "═══════════════════\n"
-                "⚡️ <i>جهت پیگیری و تماس مشاوره در پنل ثبت شد.</i>"
-            )
-            await context.bot.send_message(chat_id=admin_chat_id, text=lead_for_admin, parse_mode="HTML")
-            logger.info(f"SUCCESS: Lead successfully sent to admin chat id {admin_chat_id}")
-        except Exception as e:
-            logger.error(f"ERROR: Failed to send lead to admin! Exception: {e}")
-    else:
-        logger.warning("WARNING: ADMIN_CHAT_ID is empty or not set in Railway environment variables!")
-
+    contact = message.contact
+    owner_id = getattr(contact, "user_id", None)
+    if owner_id not in (None, user.id):
+        await message.reply_text("لطفاً شمارهٔ خودتان را با دکمهٔ ربات ارسال کنید.", reply_markup=ReplyKeyboardRemove())
+        return
+    phone = str(getattr(contact, "phone_number", "")).strip()
+    if not phone:
+        await message.reply_text("شماره دریافت نشد؛ دوباره تلاش کنید.")
+        return
+    verified = owner_id == user.id
+    lead, _ = insert_lead(user, phone, session, verified)
     session["state"] = "completed"
+    persist_session(user.id, message.chat_id, session)
+    track(
+        user.id,
+        "lead_captured" if lead else "contact_submission_failed",
+        session,
+        {"lead_code": lead["code"] if lead else None},
+    )
+    if lead:
+        await message.reply_text(
+            "ممنون! درخواست تماس ثبت شد. مشاور آوا برای هماهنگی دربارهٔ مسیر آموزشی با شما تماس می‌گیرد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await notify_admin(context.bot, user, session, lead, verified)
+    else:
+        await message.reply_text(
+            "به‌دلیل یک خطای فنی، درخواست تماس در این لحظه ذخیره نشد. لطفاً کمی بعد دوباره /start را بزن و مسیر را کامل کن.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    session = user_sessions.get(update.effective_user.id) if update.effective_user else None
+    user, message = update.effective_user, update.message
+    if not user or not message:
+        return
+    session = load_session(user.id)
+    if session and session.get("state") == "awaiting_contact":
+        if message.text and message.text.strip().casefold() in {"فعلاً تماس نمی‌خواهم", "نه", "رد کردن", "skip"}:
+            session["state"] = "declined"
+            persist_session(user.id, message.chat_id, session)
+            track(user.id, "contact_declined", session)
+            await message.reply_text("باشه؛ نتیجهٔ آزمون برایت می‌ماند. هر وقت خواستی دوباره /start را بزن.", reply_markup=ReplyKeyboardRemove())
+            return
+    if session and session.get("state") == "awaiting_city":
+        city = (message.text or "").strip()
+        if city.casefold() not in {"رد کردن", "skip", "نمی‌دانم"}:
+            session["city"] = city[:60]
+        else:
+            session["city"] = ""
+        session["state"] = "awaiting_contact"
+        persist_session(user.id, message.chat_id, session)
+        await show_result_and_contact(message.chat_id, user.id, context)
+        return
     if not session:
-        await update.message.reply_text("برای شروع تعیین سطح رایگان آکادمی آوا، لطفاً /start را بزنید.")
-    elif session.get("state") == "awaiting_contact":
-        await update.message.reply_text("برای صدور و مشاهده کارنامه، لطفاً از دکمه «📊 مشاهده کارنامه و دریافت مشاوره تخصصی 📱» استفاده کنید.")
+        await message.reply_text("برای شروع مسیر رایگان آوا /start را بزنید.")
     elif session.get("state") == "quiz":
-        await update.message.reply_text("لطفاً برای ثبت پاسخ، گزینه‌های داخل پیام سؤال را لمس کنید.")
+        await message.reply_text("برای ثبت پاسخ، یکی از گزینه‌های زیر سؤال را لمس کنید.")
+    elif session.get("state") == "awaiting_contact":
+        await message.reply_text("اگر تماس مشاور را می‌خواهید، دکمهٔ ارسال شماره را بزنید؛ در غیر این صورت «فعلاً تماس نمی‌خواهم» را انتخاب کنید.")
+    else:
+        await message.reply_text("لطفاً یکی از گزینه‌های نمایش‌داده‌شده را انتخاب کنید یا /start را بزنید.")
+
+
+async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, message = update.effective_user, update.message
+    if not user or not message:
+        return
+    session = load_session(user.id)
+    if session:
+        session["state"] = "abandoned"
+        persist_session(user.id, message.chat_id, session)
+        track(user.id, "stopped", session)
+    user_sessions.pop(user.id, None)
+    await message.reply_text("باشه، آزمون متوقف شد. هر زمان خواستی با /start ادامه بده.", reply_markup=ReplyKeyboardRemove())
+
+
+async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, message = update.effective_user, update.message
+    if not user or not message:
+        return
+    try:
+        with connect_db() as conn:
+            conn.execute("DELETE FROM leads WHERE telegram_user_id = ?", (user.id,))
+            conn.execute("DELETE FROM funnel_events WHERE user_id = ?", (user.id,))
+            conn.execute("DELETE FROM funnel_sessions WHERE user_id = ?", (user.id,))
+        user_sessions.pop(user.id, None)
+        await message.reply_text("اطلاعات و سابقهٔ این ربات پاک شد.", reply_markup=ReplyKeyboardRemove())
+    except Exception:
+        logger.exception("Could not delete user data")
+        await message.reply_text("پاک‌کردن اطلاعات انجام نشد؛ لطفاً بعداً دوباره تلاش کنید.")
+
+
+def admin_chat_allowed(update: Update) -> bool:
+    expected = os.getenv("ADMIN_CHAT_ID", "").strip()
+    try:
+        return bool(expected) and update.effective_chat is not None and update.effective_chat.id == int(expected)
+    except ValueError:
+        return False
+
+
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not admin_chat_allowed(update):
+        if update.message:
+            await update.message.reply_text("این گزارش فقط در گفت‌وگوی ادمین قابل‌استفاده است.")
+        return
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+    try:
+        with connect_db() as conn:
+            event_rows = conn.execute(
+                "SELECT event, COUNT(DISTINCT user_id) AS n FROM funnel_events WHERE created_at >= ? GROUP BY event",
+                (since,),
+            ).fetchall()
+            source_rows = conn.execute(
+                """SELECT source,
+                   COUNT(DISTINCT CASE WHEN event='start' THEN user_id END) AS starts,
+                   COUNT(DISTINCT CASE WHEN event='quiz_completed' THEN user_id END) AS quizzes,
+                   COUNT(DISTINCT CASE WHEN event='lead_captured' THEN user_id END) AS leads
+                   FROM funnel_events WHERE created_at >= ? GROUP BY source ORDER BY starts DESC LIMIT 10""",
+                (since,),
+            ).fetchall()
+        counts = {row["event"]: row["n"] for row in event_rows}
+        starts = counts.get("start", 0)
+        quizzes = counts.get("quiz_completed", 0)
+        leads = counts.get("lead_captured", 0)
+        conversion = round(100 * leads / starts, 1) if starts else 0
+        lines = [
+            "📈 <b>قیف ربات آوا — ۷ روز اخیر</b>",
+            f"شروع: <b>{starts}</b>",
+            f"تکمیل آزمون: <b>{quizzes}</b>",
+            f"درخواست تماس با شماره: <b>{leads}</b>",
+            f"تبدیل شروع به لید: <b>{conversion}%</b>",
+            "",
+            "<b>تفکیک منبع تبلیغ</b>",
+        ]
+        for row in source_rows:
+            rate = round(100 * row["leads"] / row["starts"], 1) if row["starts"] else 0
+            lines.append(f"• <code>{html.escape(row['source'])}</code>: {row['starts']} شروع، {row['quizzes']} آزمون، {row['leads']} لید ({rate}٪)")
+        lines.append("\nامتیاز کیفیت در پیام هر لید آمده؛ آن را با تماس موفق/ثبت‌نام بسنجید تا معیار واقعی‌تر شود.")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    except Exception:
+        logger.exception("Could not create admin report")
+        await update.message.reply_text("گزارش در دسترس نیست؛ لاگ سرویس را بررسی کنید.")
+
+
+async def retry_pending_leads(application: Application):
+    admin_chat_id = os.getenv("ADMIN_CHAT_ID", "").strip()
+    if not admin_chat_id:
+        return
+    # Saved leads remain durable even when a Telegram notification fails. A later restart retries.
+    try:
+        with connect_db() as conn:
+            pending = conn.execute(
+                "SELECT * FROM leads WHERE notified_at IS NULL ORDER BY id DESC LIMIT 25"
+            ).fetchall()
+        for row in pending:
+            r = dict(row)
+            text = (
+                f"🔥 <b>لید ذخیره‌شده برای پیگیری</b>\n"
+                f"🧾 کد: <code>{html.escape(r['lead_code'])}</code> | ⭐ {html.escape(r['quality_label'])} ({r['quality_score']}/100)\n"
+                f"👤 {html.escape((r['first_name'] or '') + ' ' + (r['last_name'] or ''))} | @{html.escape(r['username'] or 'ندارد')}\n"
+                f"🆔 <code>{r['telegram_user_id']}</code> | 📞 <code>{html.escape(r['phone'])}</code>\n"
+                f"🌐 {html.escape(r['language_name'])} | {r['score']}/{r['total_questions']} — {html.escape(r['estimated_level'])}\n"
+                f"🎯 {html.escape(r['goal'])}{' — ' + html.escape(r['exam']) if r['exam'] else ''}\n"
+                f"👥 {html.escape(r['learner'])} | {html.escape(r['age_group'] or '—')} | 🏫 {html.escape(r['study_format'])}\n"
+                f"⏱ {html.escape(r['start_time'])} | 📍 {html.escape(r['city'] or '—')} | 📣 {html.escape(r['source'])}"
+            )
+            await application.bot.send_message(chat_id=int(admin_chat_id), text=text, parse_mode="HTML")
+            with connect_db() as conn:
+                conn.execute("UPDATE leads SET notified_at = ? WHERE id = ?", (utc_now(), r["id"]))
+    except Exception:
+        logger.exception("Pending lead notification retry failed")
+
+
+async def post_init(application: Application):
+    init_database()
+    await retry_pending_leads(application)
+
 
 def main():
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("متغیر BOT_TOKEN یافت نشد!")
-
-    app = Application.builder().token(token).build()
-
+    app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stop", stop))
+    app.add_handler(CommandHandler("forget", forget))
+    app.add_handler(CommandHandler("report", report_command))
+    app.add_handler(CallbackQueryHandler(resume_or_restart, pattern=r"^flow:"))
     app.add_handler(CallbackQueryHandler(language_handler, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(answer_handler, pattern=r"^ans:"))
-    app.add_handler(CallbackQueryHandler(goal_handler, pattern=r"^goal_"))
+    app.add_handler(CallbackQueryHandler(goal_handler, pattern=r"^goal:"))
+    app.add_handler(CallbackQueryHandler(exam_handler, pattern=r"^exam:"))
+    app.add_handler(CallbackQueryHandler(learner_handler, pattern=r"^learner:"))
+    app.add_handler(CallbackQueryHandler(age_handler, pattern=r"^age:"))
+    app.add_handler(CallbackQueryHandler(format_handler, pattern=r"^format:"))
+    app.add_handler(CallbackQueryHandler(time_handler, pattern=r"^time:"))
     app.add_handler(MessageHandler(filters.CONTACT, contact_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-
-    logger.info("ربات آکادمی آوا با موفقیت اجرا شد.")
+    logger.info("Ava language lead funnel is running")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
+
+
