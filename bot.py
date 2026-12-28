@@ -933,6 +933,22 @@ async def retry_pending_leads(application: Application):
 
 async def post_init(application: Application):
     init_database()
+    # Option positions are randomized at process startup. Invalidate any old quiz
+    # keyboard so a click from before a restart cannot be graded against a new order.
+    with connect_db() as conn:
+        rows = conn.execute(
+            "SELECT user_id, data_json FROM funnel_sessions WHERE state = 'quiz'"
+        ).fetchall()
+        for row in rows:
+            try:
+                session = json.loads(row["data_json"])
+                session.pop("current_msg_id", None)
+                conn.execute(
+                    "UPDATE funnel_sessions SET data_json = ?, updated_at = ? WHERE user_id = ?",
+                    (json.dumps(session, ensure_ascii=False), utc_now(), row["user_id"]),
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                logger.exception("Could not invalidate a stale quiz keyboard")
     await retry_pending_leads(application)
 
 
