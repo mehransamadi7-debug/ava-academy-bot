@@ -297,18 +297,16 @@ def level_info(score: int, total: int) -> tuple[str, str]:
 
 def lead_quality(session: dict[str, Any], contact_verified: bool = True) -> tuple[int, str]:
     # امتیاز، اولویت تماس است و تخمین احتمال خرید نیست؛ بعداً با دادهٔ واقعی فروش تنظیم شود.
-    goal_points = {"study": 25, "exam": 25, "work": 18, "child": 22, "general": 10, "unsure": 3}
-    time_points = {"now": 30, "soon": 24, "later": 12, "exploring": 0}
-    format_points = 10 if session.get("format_key") != "flexible" else 3
-    learner_points = 10 if session.get("learner_key") != "unsure" else 2
-    exam_points = 5 if session.get("goal_key") == "exam" and session.get("exam_key") not in (None, "other") else 0
-    contact_points = 20 if contact_verified else 12
-    score = min(100, goal_points.get(session.get("goal_key"), 0)
+    goal_points = {"study": 30, "exam": 30, "work": 25, "child": 25, "general": 18, "unsure": 8}
+    time_points = {"now": 20, "soon": 16, "later": 8, "exploring": 0}
+    exam_points = 10 if session.get("goal_key") == "exam" and session.get("exam_key") not in (None, "other") else 0
+    contact_points = 30 if contact_verified else 20
+    score = min(100, goal_points.get(session.get("goal_key"), 8)
                 + time_points.get(session.get("start_time_key"), 0)
-                + format_points + learner_points + exam_points + contact_points)
-    if score >= 75 and contact_verified:
+                + exam_points + contact_points)
+    if score >= 70 and contact_verified:
         return score, "اولویت بالا 🔥"
-    if score >= 55:
+    if score >= 45:
         return score, "اولویت متوسط 🟠"
     return score, "پیگیری پرورشی 🟡"
 
@@ -403,9 +401,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track(user.id, "start", session, {"start_parameter": source})
     await message.reply_text(
         f"سلام {html.escape(user.first_name)} عزیز 👋 به آکادمی زبان آوا خوش آمدی.\n\n"
-        "با یک آزمون کوتاه، مسیر مناسب یادگیری زبانت را پیدا می‌کنیم. بعد از آزمون چند سؤال دربارهٔ هدف و زمان شروع می‌پرسیم تا اگر خواستی، مشاور پیشنهاد دقیق‌تری بدهد.\n\n"
-        "نتیجهٔ آزمون را بدون شماره هم می‌بینی. برای ادامهٔ مسیر و آمار کمپین، وضعیت آزمون و انتخاب‌ها ذخیره می‌شود؛ شماره فقط وقتی ذخیره و برای آوا ارسال می‌شود که خودت درخواست تماس بدهی. با /forget می‌توانی داده‌هایت را پاک کنی.\n\n"
-        "⏱ حدود ۳ دقیقه",
+        "یک آزمون کوتاه بده، نتیجه‌ات را ببین و مسیر مناسب یادگیری را پیدا کن. بعد از آزمون فقط هدفت را می‌پرسیم؛ اگر دنبال آمادگی آزمون باشی، نام آزمون را هم انتخاب می‌کنی.\n\n"
+        "نتیجه را بدون شماره هم می‌بینی. شماره فقط وقتی برای آوا فرستاده می‌شود که خودت درخواست تماس بدهی. با /forget می‌توانی داده‌هایت را پاک کنی.\n\n"
+        "⏱ حدود ۲ تا ۳ دقیقه",
         reply_markup=InlineKeyboardMarkup(LANGUAGE_OPTIONS),
         parse_mode="HTML",
     )
@@ -530,13 +528,17 @@ async def goal_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         question_text, prefix, items = "کدام آزمون مدنظرتان است؟", "exam:", next_items
     else:
         session["exam"] = ""
-        session["state"] = "awaiting_learner"
-        question_text, prefix, items = "این مسیر برای چه کسی است؟", "learner:", LEARNERS
+        session["state"] = "awaiting_contact"
     persist_session(user_id, query.message.chat_id, session)
     track(user_id, "goal_selected", session, {"goal": goal_key})
+    if goal_key != "exam":
+        track(user_id, "intent_completed", session, {"goal": goal_key})
     await query.answer()
     await query.edit_message_reply_markup(reply_markup=None)
-    await context.bot.send_message(query.message.chat_id, question_text, reply_markup=keyboard(items, prefix))
+    if goal_key == "exam":
+        await context.bot.send_message(query.message.chat_id, question_text, reply_markup=keyboard(items, prefix))
+    else:
+        await show_result_and_contact(query.message.chat_id, user_id, context)
 
 
 async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -548,11 +550,12 @@ async def exam_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not session or session.get("state") != "awaiting_exam" or exam_key not in exams:
         await query.answer("این انتخاب در نشست فعلی معتبر نیست.", show_alert=True)
         return
-    session.update(exam_key=exam_key, exam=exams[exam_key], state="awaiting_learner")
+    session.update(exam_key=exam_key, exam=exams[exam_key], state="awaiting_contact")
     persist_session(user_id, query.message.chat_id, session)
+    track(user_id, "intent_completed", session, {"goal": "exam", "exam": exam_key})
     await query.answer()
     await query.edit_message_reply_markup(reply_markup=None)
-    await context.bot.send_message(query.message.chat_id, "این مسیر برای چه کسی است؟", reply_markup=keyboard(LEARNERS, "learner:"))
+    await show_result_and_contact(query.message.chat_id, user_id, context)
 
 
 async def learner_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -639,6 +642,13 @@ async def show_result_and_contact(chat_id: int, user_id: int, context: ContextTy
     language_key = session.get("language", "en")
     total = session.get("total_questions", len(QUESTIONS.get(language_key, [])))
     level, _ = level_info(session.get("score", 0), total)
+    session.setdefault("learner_key", "unsure")
+    session.setdefault("learner", "هنوز مشخص نشده")
+    session.setdefault("format_key", "flexible")
+    session.setdefault("study_format", "هنوز مشخص نشده")
+    session.setdefault("start_time_key", "exploring")
+    session.setdefault("start_time", "هنوز مشخص نشده")
+    session.setdefault("city", "")
     await context.bot.send_message(
         chat_id,
         report_text(session.get("first_name", "دوست آوا"), LANGUAGES.get(language_key, "نامشخص"), session.get("score", 0),
@@ -658,10 +668,11 @@ async def show_result_and_contact(chat_id: int, user_id: int, context: ContextTy
     )
     await context.bot.send_message(
         chat_id,
-        "اگر دوست داری دربارهٔ کلاس مناسب، زمان‌بندی و هزینه‌ها با مشاور آوا صحبت کنی، شمارهٔ خودت را با دکمهٔ تماس بفرست. "
-        "ارسال شماره اختیاری است؛ با انتخاب «فعلاً تماس نمی‌خواهم» آزمون تمام می‌شود.",
+        "می‌خواهی بر اساس همین نتیجه، دربارهٔ کلاس مناسب و هزینه‌ها راهنمایی بگیری؟\n\n"
+        "برای درخواست تماس مشاور آوا، دکمهٔ زیر را بزن و شمارهٔ خودت را ارسال کن. این کار اختیاری است و شماره بدون درخواست خودت فرستاده نمی‌شود.",
         reply_markup=contact_keyboard,
     )
+    track(user_id, "contact_prompt_shown", session, {"goal": session.get("goal_key")})
 
 
 def insert_lead(user: Any, phone: str, session: dict[str, Any], contact_verified: bool) -> tuple[dict[str, Any] | None, bool]:
@@ -767,6 +778,7 @@ async def contact_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("شماره دریافت نشد؛ دوباره تلاش کنید.")
         return
     verified = owner_id == user.id
+    track(user.id, "contact_submitted", session, {"verified": verified})
     lead, _ = insert_lead(user, phone, session, verified)
     session["state"] = "completed"
     persist_session(user.id, message.chat_id, session)
@@ -863,7 +875,11 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message:
             await update.message.reply_text("این گزارش فقط در گفت‌وگوی ادمین قابل‌استفاده است.")
         return
-    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+    try:
+        days = max(1, min(90, int(context.args[0]))) if context.args else 7
+    except ValueError:
+        days = 7
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     try:
         with connect_db() as conn:
             event_rows = conn.execute(
@@ -874,28 +890,44 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 """SELECT source,
                    COUNT(DISTINCT CASE WHEN event='start' THEN user_id END) AS starts,
                    COUNT(DISTINCT CASE WHEN event='quiz_completed' THEN user_id END) AS quizzes,
-                   COUNT(DISTINCT CASE WHEN event='lead_captured' THEN user_id END) AS leads
+                   COUNT(DISTINCT CASE WHEN event='contact_prompt_shown' OR event='result_shown' THEN user_id END) AS prompts,
+                   COUNT(DISTINCT CASE WHEN event='lead_captured' THEN user_id END) AS leads,
+                   COUNT(DISTINCT CASE WHEN event='contact_declined' THEN user_id END) AS declines
                    FROM funnel_events WHERE created_at >= ? GROUP BY source ORDER BY starts DESC LIMIT 10""",
                 (since,),
             ).fetchall()
         counts = {row["event"]: row["n"] for row in event_rows}
         starts = counts.get("start", 0)
         quizzes = counts.get("quiz_completed", 0)
+        intent = counts.get("intent_completed", 0)
+        prompts = max(counts.get("contact_prompt_shown", 0), counts.get("result_shown", 0))
+        contact_submitted = counts.get("contact_submitted", 0)
         leads = counts.get("lead_captured", 0)
+        declines = counts.get("contact_declined", 0)
+        failures = counts.get("contact_submission_failed", 0)
+        no_action = max(0, prompts - leads - declines)
         conversion = round(100 * leads / starts, 1) if starts else 0
+        quiz_rate = round(100 * quizzes / starts, 1) if starts else 0
+        prompt_rate = round(100 * prompts / quizzes, 1) if quizzes else 0
+        contact_rate = round(100 * leads / prompts, 1) if prompts else 0
         lines = [
-            "📈 <b>قیف ربات آوا — ۷ روز اخیر</b>",
+            f"📈 <b>قیف ربات آوا — {days} روز اخیر</b>",
             f"شروع: <b>{starts}</b>",
-            f"تکمیل آزمون: <b>{quizzes}</b>",
-            f"درخواست تماس با شماره: <b>{leads}</b>",
+            f"تکمیل آزمون: <b>{quizzes}</b> ({quiz_rate}% از شروع‌ها)",
+            f"تکمیل انتخاب هدف/آزمون: <b>{intent}</b>",
+            f"نمایش نتیجه و درخواست تماس: <b>{prompts}</b> ({prompt_rate}% از تکمیل آزمون)",
+            f"ارسال شماره: <b>{contact_submitted}</b> | ثبت موفق لید: <b>{leads}</b> ({contact_rate}% از نمایش درخواست)",
+            f"رد صریح تماس: <b>{declines}</b> | بدون اقدام پس از درخواست: <b>{no_action}</b>",
+            f"خطای ثبت شماره: <b>{failures}</b>",
             f"تبدیل شروع به لید: <b>{conversion}%</b>",
             "",
             "<b>تفکیک منبع تبلیغ</b>",
         ]
         for row in source_rows:
             rate = round(100 * row["leads"] / row["starts"], 1) if row["starts"] else 0
-            lines.append(f"• <code>{html.escape(row['source'])}</code>: {row['starts']} شروع، {row['quizzes']} آزمون، {row['leads']} لید ({rate}٪)")
-        lines.append("\nامتیاز کیفیت در پیام هر لید آمده؛ آن را با تماس موفق/ثبت‌نام بسنجید تا معیار واقعی‌تر شود.")
+            lines.append(f"• <code>{html.escape(row['source'])}</code>: {row['starts']} شروع، {row['quizzes']} آزمون، {row['prompts']} درخواست تماس، {row['leads']} لید ({rate}٪)")
+        lines.append("اگر منبع فقط organic است، لینک تبلیغ پارامتر start کمپین ندارد. برای بازه‌های بعد از انتشار، لینک هر آگهی را با تگ جداگانه تنظیم کنید.")
+        lines.append("امتیاز اولویت در پیام هر لید راهنمای ترتیب پیگیری است؛ آن را با تماس موفق و ثبت‌نام بسنجید.")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
     except Exception:
         logger.exception("Could not create admin report")
@@ -978,5 +1010,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
