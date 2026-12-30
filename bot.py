@@ -30,6 +30,37 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+
+
+class TelegramTokenRedactionFilter(logging.Filter):
+    """Keep Telegram Bot API tokens out of runtime logs, including exceptions."""
+
+    _token_pattern = re.compile(r"(?i)(/bot)\d+:[A-Za-z0-9_-]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            exception_text = (
+                logging.Formatter().formatException(record.exc_info)
+                if record.exc_info else ""
+            )
+            combined = f"{message}\n{exception_text}" if exception_text else message
+            redacted = self._token_pattern.sub(r"\1[REDACTED]", combined)
+            if redacted != combined:
+                record.msg = redacted
+                record.args = ()
+                record.exc_info = None
+            return True
+        except Exception:
+            # Logging must continue even if an unusual record cannot be formatted.
+            return True
+
+
+token_redaction_filter = TelegramTokenRedactionFilter()
+for log_handler in logging.getLogger().handlers:
+    log_handler.addFilter(token_redaction_filter)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 LANGUAGES = {
