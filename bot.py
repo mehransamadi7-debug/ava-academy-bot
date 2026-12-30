@@ -146,6 +146,14 @@ START_TIMES = {
     "later": "۳ تا ۶ ماه آینده",
     "exploring": "فعلاً فقط در حال بررسی هستم",
 }
+LEAD_STATUS_LABELS = {
+    "new": "جدید؛ در انتظار پیگیری",
+    "contacted": "تماس برقرار شد",
+    "qualified": "واجد شرایط",
+    "unreachable": "پاسخ نداد",
+    "unqualified": "نامرتبط یا نامناسب",
+    "enrolled": "ثبت‌نام شد",
+}
 LANGUAGE_OPTIONS = [
     [InlineKeyboardButton("🇬🇧 انگلیسی", callback_data="lang:en"),
      InlineKeyboardButton("🇩🇪 آلمانی", callback_data="lang:de")],
@@ -230,6 +238,11 @@ def init_database() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source ON funnel_events(source)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_source ON leads(source)")
+        lead_columns = {row["name"] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        if "followup_status" not in lead_columns:
+            conn.execute("ALTER TABLE leads ADD COLUMN followup_status TEXT NOT NULL DEFAULT 'new'")
+        if "status_updated_at" not in lead_columns:
+            conn.execute("ALTER TABLE leads ADD COLUMN status_updated_at TEXT")
 
 
 def load_session(user_id: int) -> dict[str, Any] | None:
@@ -714,6 +727,20 @@ def insert_lead(user: Any, phone: str, session: dict[str, Any], contact_verified
         return None, False
 
 
+def lead_status_keyboard(lead_code: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📞 تماس برقرار شد", callback_data=f"lead_status:{lead_code}:contacted"),
+            InlineKeyboardButton("✅ واجد شرایط", callback_data=f"lead_status:{lead_code}:qualified"),
+        ],
+        [
+            InlineKeyboardButton("⏳ پاسخ نداد", callback_data=f"lead_status:{lead_code}:unreachable"),
+            InlineKeyboardButton("🚫 نامرتبط/نامناسب", callback_data=f"lead_status:{lead_code}:unqualified"),
+        ],
+        [InlineKeyboardButton("🎓 ثبت‌نام شد", callback_data=f"lead_status:{lead_code}:enrolled")],
+    ])
+
+
 async def notify_admin(bot: Any, user: Any, session: dict[str, Any], lead: dict[str, Any] | None, contact_verified: bool) -> bool:
     admin_chat_id = os.getenv("ADMIN_CHAT_ID", "").strip()
     if not admin_chat_id or not lead:
@@ -751,13 +778,49 @@ async def notify_admin(bot: Any, user: Any, session: dict[str, Any], lead: dict[
             f"📍 {html.escape(lead['city'] or '—')} | 📣 {html.escape(lead['source'])}\n"
             "<i>امتیاز، راهنمای ترتیب پیگیری است و باید با نتیجهٔ تماس واقعی سنجیده شود.</i>"
         )
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=lead_status_keyboard(lead["code"]),
+        )
         with connect_db() as conn:
             conn.execute("UPDATE leads SET notified_at = ? WHERE id = ?", (utc_now(), lead["id"]))
         return True
     except Exception:
         logger.exception("Lead notification failed; the saved lead remains in SQLite")
         return False
+
+
+async def lead_status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if not admin_chat_allowed(update):
+        await query.answer("این کنترل فقط برای ادمین فعال است.", show_alert=True)
+        return
+    try:
+        _, lead_code, status = query.data.split(":", 2)
+    except (AttributeError, ValueError):
+        await query.answer("درخواست نامعتبر است.", show_alert=True)
+        return
+    if status not in LEAD_STATUS_LABELS:
+        await query.answer("وضعیت نامعتبر است.", show_alert=True)
+        return
+    try:
+        with connect_db() as conn:
+            row = conn.execute("SELECT id FROM leads WHERE lead_code = ?", (lead_code,)).fetchone()
+            if not row:
+                await query.answer("لید پیدا نشد؛ گزارش دیتابیس را بررسی کنید.", show_alert=True)
+                return
+            conn.execute(
+                "UPDATE leads SET followup_status = ?, status_updated_at = ? WHERE id = ?",
+                (status, utc_now(), row["id"]),
+            )
+        await query.answer(f"وضعیت ثبت شد: {LEAD_STATUS_LABELS[status]}")
+    except Exception:
+        logger.exception("Could not update lead follow-up status")
+        await query.answer("ثبت وضعیت انجام نشد؛ دوباره تلاش کنید.", show_alert=True)
 
 
 async def contact_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -875,28 +938,50 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message:
             await update.message.reply_text("این گزارش فقط در گفت‌وگوی ادمین قابل‌استفاده است.")
         return
+    args = list(context.args or [])
     try:
-        days = max(1, min(90, int(context.args[0]))) if context.args else 7
+        days = max(1, min(90, int(args[0]))) if args else 7
     except ValueError:
         days = 7
+    spend_ton = None
+    if len(args) > 1:
+        try:
+            spend_ton = max(0.0, float(args[1]))
+        except ValueError:
+            spend_ton = None
+    source_filter = re.sub(r"[^A-Za-z0-9_-]", "", args[2])[:64] if len(args) > 2 else ""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    where_sql = "created_at >= ?"
+    query_params: list[Any] = [since]
+    if source_filter:
+        where_sql += " AND source = ?"
+        query_params.append(source_filter)
     try:
         with connect_db() as conn:
             event_rows = conn.execute(
-                "SELECT event, COUNT(DISTINCT user_id) AS n FROM funnel_events WHERE created_at >= ? GROUP BY event",
-                (since,),
+                f"SELECT event, COUNT(DISTINCT user_id) AS n FROM funnel_events WHERE {where_sql} GROUP BY event",
+                query_params,
             ).fetchall()
             source_rows = conn.execute(
-                """SELECT source,
+                f"""SELECT source,
                    COUNT(DISTINCT CASE WHEN event='start' THEN user_id END) AS starts,
                    COUNT(DISTINCT CASE WHEN event='quiz_completed' THEN user_id END) AS quizzes,
                    COUNT(DISTINCT CASE WHEN event='contact_prompt_shown' OR event='result_shown' THEN user_id END) AS prompts,
                    COUNT(DISTINCT CASE WHEN event='lead_captured' THEN user_id END) AS leads,
                    COUNT(DISTINCT CASE WHEN event='contact_declined' THEN user_id END) AS declines
-                   FROM funnel_events WHERE created_at >= ? GROUP BY source ORDER BY starts DESC LIMIT 10""",
-                (since,),
+                   FROM funnel_events WHERE {where_sql} GROUP BY source ORDER BY starts DESC LIMIT 10""",
+                query_params,
+            ).fetchall()
+            status_rows = conn.execute(
+                f"SELECT followup_status, COUNT(*) AS n FROM leads WHERE {where_sql} GROUP BY followup_status",
+                query_params,
             ).fetchall()
         counts = {row["event"]: row["n"] for row in event_rows}
+        status_counts = {row["followup_status"] or "new": row["n"] for row in status_rows}
+        lead_records = sum(status_counts.values())
+        qualified = status_counts.get("qualified", 0)
+        enrolled = status_counts.get("enrolled", 0)
+        qualified_for_cpl = qualified + enrolled
         starts = counts.get("start", 0)
         quizzes = counts.get("quiz_completed", 0)
         intent = counts.get("intent_completed", 0)
@@ -911,7 +996,7 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prompt_rate = round(100 * prompts / quizzes, 1) if quizzes else 0
         contact_rate = round(100 * leads / prompts, 1) if prompts else 0
         lines = [
-            f"📈 <b>قیف ربات آوا — {days} روز اخیر</b>",
+            f"📈 <b>قیف ربات آوا — {days} روز اخیر</b>{' — ' + html.escape(source_filter) if source_filter else ''}",
             f"شروع: <b>{starts}</b>",
             f"تکمیل آزمون: <b>{quizzes}</b> ({quiz_rate}% از شروع‌ها)",
             f"تکمیل انتخاب هدف/آزمون: <b>{intent}</b>",
@@ -919,15 +1004,28 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"ارسال شماره: <b>{contact_submitted}</b> | ثبت موفق لید: <b>{leads}</b> ({contact_rate}% از نمایش درخواست)",
             f"رد صریح تماس: <b>{declines}</b> | بدون اقدام پس از درخواست: <b>{no_action}</b>",
             f"خطای ثبت شماره: <b>{failures}</b>",
-            f"تبدیل شروع به لید: <b>{conversion}%</b>",
             "",
-            "<b>تفکیک منبع تبلیغ</b>",
+            "<b>نتیجهٔ پیگیری لیدهای ثبت‌شده</b>",
+            f"تماس برقرار شد: <b>{status_counts.get('contacted', 0)}</b> | واجد شرایط: <b>{qualified}</b> | ثبت‌نام: <b>{enrolled}</b>",
+            f"پاسخ نداد: <b>{status_counts.get('unreachable', 0)}</b> | نامرتبط/نامناسب: <b>{status_counts.get('unqualified', 0)}</b> | هنوز بررسی‌نشده: <b>{status_counts.get('new', 0)}</b>",
         ]
+        if spend_ton is not None:
+            lines.append(f"خرج واردشده از Ads: <b>{spend_ton:.2f} TON</b>")
+            lines.append(
+                f"هزینهٔ هر شماره: <b>{spend_ton / lead_records:.2f} TON</b>" if lead_records
+                else "هزینهٔ هر شماره: هنوز لید ثبت نشده"
+            )
+            lines.append(
+                f"هزینهٔ هر لید واجد شرایط یا ثبت‌نام‌شده: <b>{spend_ton / qualified_for_cpl:.2f} TON</b>" if qualified_for_cpl
+                else "هزینهٔ هر لید واجد شرایط: هنوز داده‌ای ثبت نشده"
+            )
+        lines.extend([f"تبدیل شروع به لید: <b>{conversion}%</b>", "", "<b>تفکیک منبع تبلیغ</b>"])
         for row in source_rows:
             rate = round(100 * row["leads"] / row["starts"], 1) if row["starts"] else 0
             lines.append(f"• <code>{html.escape(row['source'])}</code>: {row['starts']} شروع، {row['quizzes']} آزمون، {row['prompts']} درخواست تماس، {row['leads']} لید ({rate}٪)")
-        lines.append("اگر منبع فقط organic است، لینک تبلیغ پارامتر start کمپین ندارد. برای بازه‌های بعد از انتشار، لینک هر آگهی را با تگ جداگانه تنظیم کنید.")
-        lines.append("امتیاز اولویت در پیام هر لید راهنمای ترتیب پیگیری است؛ آن را با تماس موفق و ثبت‌نام بسنجید.")
+        if not source_filter:
+            lines.append("اگر منبع فقط organic است، لینک تبلیغ پارامتر start کمپین ندارد. برای هر آگهی از تگ جداگانه استفاده کنید.")
+        lines.append("وضعیت واقعی هر لید را از دکمه‌های پیام ادمین ثبت کنید تا هزینهٔ لید واجد شرایط محاسبه شود.")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
     except Exception:
         logger.exception("Could not create admin report")
@@ -956,7 +1054,12 @@ async def retry_pending_leads(application: Application):
                 f"👥 {html.escape(r['learner'])} | {html.escape(r['age_group'] or '—')} | 🏫 {html.escape(r['study_format'])}\n"
                 f"⏱ {html.escape(r['start_time'])} | 📍 {html.escape(r['city'] or '—')} | 📣 {html.escape(r['source'])}"
             )
-            await application.bot.send_message(chat_id=int(admin_chat_id), text=text, parse_mode="HTML")
+            await application.bot.send_message(
+                chat_id=int(admin_chat_id),
+                text=text,
+                parse_mode="HTML",
+                reply_markup=lead_status_keyboard(r.get("lead_code", "")),
+            )
             with connect_db() as conn:
                 conn.execute("UPDATE leads SET notified_at = ? WHERE id = ?", (utc_now(), r["id"]))
     except Exception:
@@ -1002,6 +1105,7 @@ def main():
     app.add_handler(CallbackQueryHandler(age_handler, pattern=r"^age:"))
     app.add_handler(CallbackQueryHandler(format_handler, pattern=r"^format:"))
     app.add_handler(CallbackQueryHandler(time_handler, pattern=r"^time:"))
+    app.add_handler(CallbackQueryHandler(lead_status_handler, pattern=r"^lead_status:"))
     app.add_handler(MessageHandler(filters.CONTACT, contact_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     logger.info("Ava language lead funnel is running")
@@ -1010,4 +1114,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
